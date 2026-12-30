@@ -40,6 +40,26 @@ $ErrorActionPreference = 'Stop'
 $now = Get-Date -Format 'yyyy-MM-dd-HHmm'
 $day = Get-Date -Format 'yyyy-MM-dd'
 
+# This repository's workflow logs are public. Publish only the lines that say why
+# Wrangler or Cloudflare refused, with addresses and identifiers removed.
+function Get-D1SafeCliError {
+  param([AllowNull()][object[]]$Output)
+
+  $reasons = foreach ($line in (($Output | ForEach-Object { "$_" }) -join "`n") -split "`r?`n") {
+    $text = $line -replace '\x1b\[[0-9;]*m', ''
+    if ($text -notmatch '\[ERROR\]|\[code:\s*\d+\]') { continue }
+    $text = $text -replace '[a-zA-Z][a-zA-Z0-9+.-]*://\S+', '<url>'
+    $text = $text -replace '/(accounts|zones|user)/[^\s)"'']*', '<path>'
+    $text = $text -replace '[^\s"''<>]+@[^\s"''<>]+', '<email>'
+    $text = $text -replace '[0-9a-fA-F]{8}(-[0-9a-fA-F]{4,})+|[A-Za-z0-9_=+\-]{24,}', '<id>'
+    ($text -replace '[^\x20-\x7e]', '').Trim()
+  }
+  $summary = (@($reasons) | Select-Object -Unique -First 3) -join ' | '
+  if (-not $summary) { return 'Wrangler gave no error line that is safe to publish.' }
+  if ($summary.Length -gt 300) { $summary = $summary.Substring(0, 300) }
+  return "Reported: $summary"
+}
+
 $result = [pscustomobject]@{ Key = $null; ReceiptKey = $null }
 Invoke-D1BackupTempDirectory -Name "d1-backup-$now-$([guid]::NewGuid().ToString('N'))" -Operation {
   param([string]$TemporaryDirectory)
@@ -49,13 +69,13 @@ Invoke-D1BackupTempDirectory -Name "d1-backup-$now-$([guid]::NewGuid().ToString(
   $bookmark = $null
   $bookmarkCapturedAt = $null
   if ($Env -eq 'production') {
-    # Capture output privately: neither recovery values nor raw CLI errors
+    # Capture output privately: neither recovery values nor raw CLI output
     # belong in the public workflow log. This operation only reads D1.
     try {
       $bookmarkOutput = & pnpm --dir apps/worker exec wrangler d1 time-travel info $DbName --env $Env --json *>&1
     }
-    catch { throw 'Production Time Travel lookup failed; no backup success recorded.' }
-    if ($LASTEXITCODE -ne 0) { throw "Production Time Travel lookup failed (exit $LASTEXITCODE); no backup success recorded." }
+    catch { throw "Production Time Travel lookup failed; no backup success recorded. $(Get-D1SafeCliError $_)" }
+    if ($LASTEXITCODE -ne 0) { throw "Production Time Travel lookup failed (exit $LASTEXITCODE); no backup success recorded. $(Get-D1SafeCliError $bookmarkOutput)" }
     try {
       $bookmark = ($bookmarkOutput | Out-String | ConvertFrom-Json -ErrorAction Stop).bookmark
     }
@@ -72,8 +92,8 @@ Invoke-D1BackupTempDirectory -Name "d1-backup-$now-$([guid]::NewGuid().ToString(
   try {
     $exportOutput = & pnpm --dir apps/worker exec wrangler d1 export $DbName --env $Env --remote --output $file *>&1
   }
-  catch { throw 'wrangler d1 export failed; no backup success recorded.' }
-  if ($LASTEXITCODE -ne 0) { throw "wrangler d1 export failed (exit $LASTEXITCODE)" }
+  catch { throw "wrangler d1 export failed; no backup success recorded. $(Get-D1SafeCliError $_)" }
+  if ($LASTEXITCODE -ne 0) { throw "wrangler d1 export failed (exit $LASTEXITCODE). $(Get-D1SafeCliError $exportOutput)" }
 
   $size = (Get-Item $file).Length
   if ($size -lt 1024) {
@@ -90,8 +110,8 @@ Invoke-D1BackupTempDirectory -Name "d1-backup-$now-$([guid]::NewGuid().ToString(
   try {
     $uploadOutput = & pnpm --dir apps/worker exec wrangler r2 object put "$BucketName/$($result.Key)" --file=$transportFile --remote *>&1
   }
-  catch { throw 'wrangler r2 object put failed; no backup success recorded.' }
-  if ($LASTEXITCODE -ne 0) { throw "wrangler r2 object put failed (exit $LASTEXITCODE)" }
+  catch { throw "wrangler r2 object put failed; no backup success recorded. $(Get-D1SafeCliError $_)" }
+  if ($LASTEXITCODE -ne 0) { throw "wrangler r2 object put failed (exit $LASTEXITCODE). $(Get-D1SafeCliError $uploadOutput)" }
 
   if ($Env -eq 'production') {
     $receiptFile = Join-Path $TemporaryDirectory 'recovery.json'
@@ -113,8 +133,8 @@ Invoke-D1BackupTempDirectory -Name "d1-backup-$now-$([guid]::NewGuid().ToString(
     try {
       $receiptOutput = & pnpm --dir apps/worker exec wrangler r2 object put "$BucketName/$($result.ReceiptKey)" --file=$receiptFile --remote *>&1
     }
-    catch { throw 'Private recovery receipt upload failed; no backup success recorded.' }
-    if ($LASTEXITCODE -ne 0) { throw "Private recovery receipt upload failed (exit $LASTEXITCODE); no backup success recorded." }
+    catch { throw "Private recovery receipt upload failed; no backup success recorded. $(Get-D1SafeCliError $_)" }
+    if ($LASTEXITCODE -ne 0) { throw "Private recovery receipt upload failed (exit $LASTEXITCODE); no backup success recorded. $(Get-D1SafeCliError $receiptOutput)" }
     Write-Host "[d1-backup] private recovery receipt -> r2://$BucketName/$($result.ReceiptKey)"
   }
 }

@@ -11,7 +11,7 @@ on:
         options:
           - production
       snapshot_key:
-        description: Exact sanitized R2 SQL snapshot key produced by D1 backup
+        description: Exact R2 snapshot key produced by D1 backup (.sql.gz, or a legacy .sql)
         required: true
         type: string
 
@@ -80,6 +80,9 @@ jobs:
             return 'opaque'
           }
 
+          . ./scripts/d1-rehearsal-ledger.ps1
+          $repositoryMigrations = @(Get-ChildItem -LiteralPath 'apps/worker/migrations' -Filter '*.sql' | ForEach-Object Name)
+
           try {
             $create = & pnpm --dir apps/worker exec wrangler d1 create $database --location enam *>&1
             if ($LASTEXITCODE -ne 0) { throw 'Disposable D1 creation failed.' }
@@ -114,11 +117,11 @@ jobs:
 
             ./scripts/d1-restore.ps1 -Env $env:SOURCE_ENV -DbName $database -BucketName $bucket -SnapshotKey $env:SNAPSHOT_KEY
 
-            $beforeLedger = Invoke-D1Rows 'SELECT COUNT(*) AS migration_count, MAX(name) AS latest_migration FROM d1_migrations;'
+            $beforeLedger = @((Invoke-D1Rows 'SELECT name FROM d1_migrations ORDER BY name;').name)
             $beforeCounts = Invoke-D1Rows "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%') AS table_count, (SELECT COUNT(*) FROM members) AS members_count, (SELECT COUNT(*) FROM bid_years) AS bid_years_count, (SELECT COUNT(*) FROM bid_sessions) AS bid_sessions_count, (SELECT COUNT(*) FROM audit_log) AS audit_log_count, (SELECT COUNT(*) FROM annual_plan_receipts) AS annual_plan_receipts_count;"
             $beforeQuick = Invoke-D1Rows 'PRAGMA quick_check;'
             $beforeForeignKeys = Invoke-D1Rows 'PRAGMA foreign_key_check;'
-            if ($beforeLedger[0].migration_count -ne 67 -or $beforeLedger[0].latest_migration -ne '0067_bid_evidence_insert_seals.sql' -or $beforeQuick[0].quick_check -ne 'ok' -or $beforeForeignKeys.Count -ne 0) {
+            if (-not (Test-D1RehearsalLedger -Applied $beforeLedger -Repository $repositoryMigrations) -or $beforeQuick[0].quick_check -ne 'ok' -or $beforeForeignKeys.Count -ne 0) {
               throw 'Restored source snapshot did not satisfy the pre-migration integrity gate.'
             }
 
@@ -128,17 +131,18 @@ jobs:
               throw "Disposable D1 migration apply failed (category=$category)."
             }
 
-            $afterLedger = Invoke-D1Rows 'SELECT COUNT(*) AS migration_count, MAX(name) AS latest_migration FROM d1_migrations;'
-            $afterCounts = Invoke-D1Rows "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%') AS table_count, (SELECT COUNT(*) FROM members) AS members_count, (SELECT COUNT(*) FROM bid_years) AS bid_years_count, (SELECT COUNT(*) FROM bid_sessions) AS bid_sessions_count, (SELECT COUNT(*) FROM audit_log) AS audit_log_count, (SELECT COUNT(*) FROM annual_plan_receipts) AS annual_plan_receipts_count, (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'annual_bid_structure_clone_state') AS clone_state_table_count;"
+            $afterLedger = @((Invoke-D1Rows 'SELECT name FROM d1_migrations ORDER BY name;').name)
+            $afterCounts = Invoke-D1Rows "SELECT (SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%') AS table_count, (SELECT COUNT(*) FROM members) AS members_count, (SELECT COUNT(*) FROM bid_years) AS bid_years_count, (SELECT COUNT(*) FROM bid_sessions) AS bid_sessions_count, (SELECT COUNT(*) FROM audit_log) AS audit_log_count, (SELECT COUNT(*) FROM annual_plan_receipts) AS annual_plan_receipts_count;"
             $afterQuick = Invoke-D1Rows 'PRAGMA quick_check;'
             $afterForeignKeys = Invoke-D1Rows 'PRAGMA foreign_key_check;'
             $coreCountsPreserved = ($beforeCounts[0].members_count -eq $afterCounts[0].members_count) -and ($beforeCounts[0].bid_years_count -eq $afterCounts[0].bid_years_count) -and ($beforeCounts[0].bid_sessions_count -eq $afterCounts[0].bid_sessions_count) -and ($beforeCounts[0].audit_log_count -eq $afterCounts[0].audit_log_count) -and ($beforeCounts[0].annual_plan_receipts_count -eq $afterCounts[0].annual_plan_receipts_count)
-            $tableDeltaCorrect = ($afterCounts[0].table_count -eq ($beforeCounts[0].table_count + 1)) -and ($afterCounts[0].clone_state_table_count -eq 1)
+            $pending = $repositoryMigrations.Count - $beforeLedger.Count
+            $tablesPreserved = if ($pending -eq 0) { $afterCounts[0].table_count -eq $beforeCounts[0].table_count } else { $afterCounts[0].table_count -ge $beforeCounts[0].table_count }
             $postIntegrity = ($afterQuick[0].quick_check -eq 'ok') -and ($afterForeignKeys.Count -eq 0)
-            if ($afterLedger[0].migration_count -ne 68 -or $afterLedger[0].latest_migration -ne '0068_annual_bid_structure_clone_state.sql' -or -not $coreCountsPreserved -or -not $tableDeltaCorrect -or -not $postIntegrity) {
+            if (-not (Test-D1RehearsalLedger -Applied $afterLedger -Repository $repositoryMigrations -Complete) -or -not $coreCountsPreserved -or -not $tablesPreserved -or -not $postIntegrity) {
               throw 'Disposable D1 post-migration verification failed.'
             }
-            Write-Host "[d1-rehearsal] PASS: restored ledger 67, applied 0068, preserved aggregate core counts, and passed quick/foreign-key integrity checks."
+            Write-Host "[d1-rehearsal] PASS: restored ledger $($beforeLedger.Count), applied $pending pending migrations, preserved aggregate core counts, and passed quick/foreign-key integrity checks."
           } finally {
             if ($null -ne $rehearsalConfigPath -and (Test-Path -LiteralPath $rehearsalConfigPath)) {
               Remove-Item -LiteralPath $rehearsalConfigPath -Force

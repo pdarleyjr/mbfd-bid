@@ -70,3 +70,4 @@ Write-Host '[PASS] D1 backup temp-directory preflight is TEMP-independent and cl
 & (Join-Path $PSScriptRoot 'test-d1-backup-recovery.ps1')
 & (Join-Path $PSScriptRoot 'test-d1-backup-transport.ps1')
 & (Join-Path $PSScriptRoot 'test-d1-restore-import.ps1')
+& (Join-Path $PSScriptRoot 'test-d1-rehearsal-ledger.ps1')
