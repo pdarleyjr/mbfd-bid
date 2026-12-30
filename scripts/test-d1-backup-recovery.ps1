@@ -86,6 +86,36 @@ foreach ($scenario in @('production', 'retired-env', 'lookup-fails', 'malformed-
   if ($scenario -in @('export-fails', 'export-throws', 'small-export') -and $state.Calls.Count -ne 2) { throw 'Backup uploaded an invalid SQL export.' }
   if ($scenario -eq 'sql-upload-fails' -and $null -ne $state.Receipt) { throw 'Receipt published before successful SQL upload.' }
 }
+# A refused command must say why, and nothing that identifies the account or data.
+$refusal = @(
+  "$([char]27)[31mX $([char]27)[41;97m[ERROR]$([char]27)[0m A request to the Cloudflare API (/accounts/0123456789abcdef0123456789abcdef/d1/database/df132142-0000-4000-8000-000000000000/export) failed.",
+  '  Authentication error [code: 10000] see https://synthetic.invalid/help?token=private-url-token for owner private.person@synthetic.invalid',
+  '  bookmark 00000001-00000002-00000003-0123456789abcdef key AbCdEfGhIjKlMnOpQrStUvWxYz012345',
+  'private-row-content'
+)
+$stages = [ordered]@{
+  'd1 time-travel info' = 'Time Travel lookup failed'
+  'd1 export' = 'd1 export failed'
+  'r2 object put' = 'r2 object put failed'
+}
+foreach ($stage in $stages.Keys) {
+  function pnpm {
+    $commandText = $args -join ' '
+    $global:LASTEXITCODE = 0
+    if ($commandText -match $stage) { $global:LASTEXITCODE = 1; return $refusal }
+    if ($commandText -match 'd1 time-travel info') { return '{"bookmark":"00000001-00000002-00000003-0123456789abcdef"}' }
+    if ($commandText -match 'd1 export') {
+      [System.IO.File]::WriteAllText($args[[Array]::IndexOf($args, '--output') + 1], ('-- synthetic backup fixture' * 100))
+    }
+  }
+  $message = $null
+  try { & (Join-Path $PSScriptRoot 'd1-backup.ps1') -Env production -DbName 'synthetic-db' -BucketName 'synthetic-private-bucket' *>&1 | Out-Null }
+  catch { $message = $_.Exception.Message }
+  if ($message -notmatch $stages[$stage]) { throw "$stage refusal was not reported: $message" }
+  if ($message -notmatch 'Authentication error \[code: 10000\]') { throw "$stage hid the reason: $message" }
+  if ($message -match 'synthetic\.invalid|private-url-token|private\.person|0123456789abcdef|df132142|AbCdEfGhIjKl|private-row-content') { throw "$stage published a private value: $message" }
+}
+
 Remove-Item Function:pnpm
 $global:LASTEXITCODE = $originalLastExitCode
-Write-Host '[PASS] D1 private recovery receipt: production success, retired scope rejection, CLI confidentiality, cleanup and nine failure paths.'
+Write-Host '[PASS] D1 private recovery receipt: production success, retired scope rejection, CLI confidentiality, cleanup, nine failure paths and three published refusal reasons.'
